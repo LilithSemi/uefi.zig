@@ -18,6 +18,9 @@ const builtin = @import("builtin");
 const Writer = std.Io.Writer;
 
 pub const is_uefi = builtin.os.tag == .uefi;
+pub const Io = @import("uefi/Io.zig");
+pub const net = @import("uefi/net.zig");
+pub const shell = @import("uefi/shell.zig");
 
 const uefi_ns = std.os.uefi;
 
@@ -31,25 +34,88 @@ pub fn encodeUtf16(
     ctx: anytype,
     comptime emit: fn (@TypeOf(ctx), [:0]const u16) void,
 ) void {
-    var buf: [buf_units:0]u16 = undefined;
-    var n: usize = 0;
-    for (bytes) |c| {
-        if (n + 2 >= buf.len) {
-            buf[n] = 0;
-            emit(ctx, buf[0..n :0]);
-            n = 0;
+    var encoder: TextEncoder(buf_units, @TypeOf(ctx), emit) = .{ .ctx = ctx };
+    encoder.write(bytes);
+    encoder.finish();
+}
+
+/// Keep UTF-8 prefixes and CRLF pairs intact across slices of a vectored write.
+pub fn TextEncoder(
+    comptime buf_units: usize,
+    comptime Context: type,
+    comptime emit: fn (Context, [:0]const u16) void,
+) type {
+    return struct {
+        ctx: Context,
+        units: [buf_units:0]u16 = undefined,
+        len: usize = 0,
+        pending: [4]u8 = undefined,
+        pending_len: usize = 0,
+        expected_len: usize = 0,
+        after_cr: bool = false,
+
+        const Encoder = @This();
+
+        pub fn write(self: *Encoder, bytes: []const u8) void {
+            for (bytes) |byte| {
+                if (self.pending_len != 0) {
+                    if (byte & 0xc0 == 0x80) {
+                        self.pending[self.pending_len] = byte;
+                        self.pending_len += 1;
+                        if (self.pending_len == self.expected_len) {
+                            self.append(std.unicode.utf8Decode(self.pending[0..self.pending_len]) catch 0xfffd);
+                            self.pending_len = 0;
+                        }
+                        continue;
+                    }
+                    self.append(0xfffd);
+                    self.pending_len = 0;
+                }
+                const len = std.unicode.utf8ByteSequenceLength(byte) catch {
+                    self.append(0xfffd);
+                    continue;
+                };
+                if (len == 1) {
+                    self.append(if (byte == 0) 0xfffd else byte);
+                } else {
+                    self.expected_len = len;
+                    self.pending[0] = byte;
+                    self.pending_len = 1;
+                }
+            }
         }
-        if (c == '\n') {
-            buf[n] = '\r';
-            n += 1;
+
+        fn append(self: *Encoder, codepoint: u21) void {
+            comptime std.debug.assert(buf_units >= 2);
+            if (self.units.len - self.len < 2) self.flush();
+            if (codepoint == '\n' and !self.after_cr) {
+                self.units[self.len] = '\r';
+                self.len += 1;
+            }
+            self.after_cr = codepoint == '\r';
+            if (codepoint <= 0xffff) {
+                self.units[self.len] = @intCast(codepoint);
+                self.len += 1;
+            } else {
+                const supplementary = codepoint - 0x10000;
+                self.units[self.len] = @intCast(0xd800 + (supplementary >> 10));
+                self.units[self.len + 1] = @intCast(0xdc00 + (supplementary & 0x3ff));
+                self.len += 2;
+            }
         }
-        buf[n] = c;
-        n += 1;
-    }
-    if (n > 0) {
-        buf[n] = 0;
-        emit(ctx, buf[0..n :0]);
-    }
+
+        fn flush(self: *Encoder) void {
+            if (self.len == 0) return;
+            self.units[self.len] = 0;
+            emit(self.ctx, self.units[0..self.len :0]);
+            self.len = 0;
+        }
+
+        pub fn finish(self: *Encoder) void {
+            if (self.pending_len != 0) self.append(0xfffd);
+            self.flush();
+        }
+    };
 }
 
 // Chunk buffer size: 256 code units plus the sentinel.
@@ -254,6 +320,18 @@ test "utf16 translation chunks a long line and still ends in CRLF" {
     try expect.eql(u16, '\n', got[600]);
 }
 
+test "utf16 translation handles split UTF-8 and CRLF" {
+    var sink: TestSink = .{ .out = .empty };
+    defer sink.out.deinit(test_allocator);
+    var encoder: TextEncoder(2, *TestSink, TestSink.append) = .{ .ctx = &sink };
+    encoder.write("\xc3");
+    encoder.write("\xa9\xf0\x9f");
+    encoder.write("\x98\x80\r");
+    encoder.write("\n\x00");
+    encoder.finish();
+    try expect.eqlSlices(u16, &.{ 0xe9, 0xd83d, 0xde00, '\r', '\n', 0xfffd }, sink.out.items);
+}
+
 test "init() returns the active writer and formats without faulting" {
     const w = init();
     try expect.ok(@TypeOf(w) == *Writer);
@@ -272,4 +350,99 @@ test "std_options + panic are the documented 0.16 shapes" {
     try expect.ok(@TypeOf(std_options) == std.Options);
     try expect.ok(@TypeOf(panic) == type);
     try expect.ok(@hasDecl(panic, "call"));
+}
+
+test "std.Io streams to the active target and runs async work inline" {
+    var backend = Io.init();
+    const interface = backend.io();
+    var buffer: [32]u8 = undefined;
+    var stream = Io.console().writerStreaming(interface, &buffer);
+    try stream.interface.writeAll("std.Io console\n");
+    try stream.interface.flush();
+
+    const Work = struct {
+        fn run(value: usize) usize {
+            return value + 1;
+        }
+    };
+    var future = interface.async(Work.run, .{@as(usize, 41)});
+    try expect.eql(usize, 42, future.await(interface));
+
+    if (is_uefi) {
+        {
+            const locked = try interface.lockStderr(&buffer, null);
+            defer interface.unlockStderr();
+            try locked.terminal().writer.writeAll("std.Io stderr\n");
+        }
+        try std.Io.sleep(interface, .fromMilliseconds(1), .awake);
+        var storage: [1]std.Io.Operation.Storage = undefined;
+        var batch: std.Io.Batch = .init(&storage);
+        defer batch.cancel(interface);
+        const index = batch.add(.{ .file_write_streaming = .{
+            .file = Io.console(),
+            .data = &.{"std.Io batch\n"},
+        } });
+        try batch.awaitAsync(interface);
+        const completion = batch.next() orelse return error.TestUnexpectedResult;
+        try expect.eql(u32, index, completion.index);
+        try expect.eql(usize, "std.Io batch\n".len, try completion.result.file_write_streaming);
+    }
+}
+
+test "std.Io completes ready operations while another batch entry waits for input" {
+    if (!is_uefi) return;
+    var backend = Io.init();
+    const interface = backend.io();
+    var storage: [2]std.Io.Operation.Storage = undefined;
+    var batch: std.Io.Batch = .init(&storage);
+    defer batch.cancel(interface);
+    var byte: [1]u8 = undefined;
+    const input = batch.add(.{ .file_read_streaming = .{ .file = Io.console(), .data = &.{&byte} } });
+    const output = batch.add(.{ .file_write_streaming = .{ .file = Io.console(), .data = &.{"std.Io ready\n"} } });
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } };
+    try batch.awaitConcurrent(interface, timeout);
+    const completion = batch.next() orelse return error.TestUnexpectedResult;
+    try expect.eql(u32, output, completion.index);
+    try expect.eql(usize, "std.Io ready\n".len, try completion.result.file_write_streaming);
+    batch.awaitConcurrent(interface, timeout) catch |err| {
+        try expect.eql(anyerror, error.Timeout, err);
+        try expect.eql(u32, input, batch.submitted.head.toIndex());
+        return;
+    };
+    return error.TestUnexpectedResult;
+}
+
+test "std.Io futex can be woken from a firmware notification" {
+    if (!is_uefi) return;
+    const Wake = struct {
+        io: std.Io,
+        value: u32 = 0,
+
+        fn notify(_: uefi_ns.Event, context: ?*anyopaque) callconv(uefi_ns.cc) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            @atomicStore(u32, &self.value, 1, .monotonic);
+            self.io.futexWake(u32, &self.value, 1);
+        }
+    };
+    var backend = Io.init();
+    var wake: Wake = .{ .io = backend.io() };
+    const boot = uefi_ns.system_table.boot_services orelse return error.TestUnexpectedResult;
+    const event = try boot.createEvent(.{ .timer = true, .signal = true }, .{
+        .tpl = .callback,
+        .function = Wake.notify,
+        .context = &wake,
+    });
+    defer boot.closeEvent(event) catch {};
+    try boot.setTimer(event, .relative, 100_000);
+    try wake.io.futexWaitTimeout(u32, &wake.value, 0, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    try expect.eql(u32, 1, @atomicLoad(u32, &wake.value, .monotonic));
+}
+
+test "std.Io gets the running UEFI application's path" {
+    if (!is_uefi) return;
+    var backend = Io.init();
+    var buffer: [256]u8 = undefined;
+    const len = try std.process.executablePath(backend.io(), &buffer);
+    try expect.ok(std.mem.startsWith(u8, buffer[0..len], "/EFI/BOOT/"));
+    try expect.ok(std.ascii.endsWithIgnoreCase(buffer[0..len], ".efi"));
 }
