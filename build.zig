@@ -74,6 +74,28 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run uefi tests in QEMU");
 
+    // Zig cannot link a riscv64 PE, so riscv64 apps link as a static PIE in
+    // ELF form and elf2efi writes the PE. Other repos get it with
+    // b.dependency("uefi", .{}).artifact("elf2efi").
+    const elf2efi = b.addExecutable(.{
+        .name = "elf2efi",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/elf2efi.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    b.installArtifact(elf2efi);
+
+    const tools_test = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/elf2efi.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    b.step("test-tools", "Run the host tests of the tools").dependOn(&b.addRunArtifact(tools_test).step);
+
     const result = target.result;
     if (result.os.tag != .uefi) {
         test_step.dependOn(&b.addFail(b.fmt(
